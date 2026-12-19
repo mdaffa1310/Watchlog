@@ -1,4 +1,5 @@
 import os
+import shutil
 import calendar
 import io
 import html
@@ -27,6 +28,24 @@ st.set_page_config(
     page_icon="🎬",
     layout="wide"
 )
+
+
+def get_secret_or_env(name: str, default: str = "") -> str:
+    env_val = (os.getenv(name) or "").strip()
+    if env_val:
+        return env_val
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
+    except Exception:
+        pass
+    return default
+
+
+# Inject DATABASE_URL from Streamlit Secrets before initializing database
+_secret_db_url = get_secret_or_env("DATABASE_URL")
+if _secret_db_url and not os.getenv("DATABASE_URL"):
+    os.environ["DATABASE_URL"] = _secret_db_url
 
 database.initialize_database()
 os.makedirs("posters", exist_ok=True)
@@ -394,12 +413,12 @@ def load_settings():
         "theme": "Dark",
         "language": "Bahasa Indonesia",
         "yearly_goal": 50,
-        "tmdb_api_key": "",
+        "tmdb_api_key": get_secret_or_env("TMDB_API_KEY", ""),
         "profile_photo": None,
         "accent_color": "#e50914",
         "layout_density": "Comfortable",
         "corner_style": "Rounded",
-        "gemini_api_key": "",
+        "gemini_api_key": get_secret_or_env("GEMINI_API_KEY", ""),
         "ai_model": "gemini-2.5-flash"
     }
 
@@ -411,6 +430,11 @@ def load_settings():
                     default.update(saved)
         except Exception:
             pass
+
+    if not (default.get("tmdb_api_key") or "").strip():
+        default["tmdb_api_key"] = get_secret_or_env("TMDB_API_KEY", "")
+    if not (default.get("gemini_api_key") or "").strip():
+        default["gemini_api_key"] = get_secret_or_env("GEMINI_API_KEY", "")
 
     return default
 
