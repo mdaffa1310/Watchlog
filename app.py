@@ -1976,14 +1976,24 @@ elif page == "Favorites":
 
 elif page == "Watchlist":
     page_title("Smart Watchlist", "Plan, prioritize, and organize your next titles.")
-    for item in database.get_watchlist_details():
+    get_wl = getattr(database, "get_watchlist_details", None)
+    if callable(get_wl):
+        watchlist_items = get_wl()
+    else:
+        watchlist_items = [
+            dict(x, priority=x.get("priority") or "Normal")
+            for x in get_all_media()
+            if x.get("status") == "Plan to Watch"
+        ]
+
+    for item in watchlist_items:
         with st.container(border=True):
             l, r = st.columns([1, 4])
             with l:
-                show_poster(item["poster"], 100)
+                show_poster(item.get("poster"), 100)
             with r:
                 st.subheader(item["title"])
-                st.caption(f"{item['media_type']} • Priority: {item['priority']}")
+                st.caption(f"{item['media_type']} • Priority: {item.get('priority', 'Normal')}")
                 if st.button("▶ Start Watching", key=f"start_{item['media_type']}_{item['id']}"):
                     update_media_status(dict(item), "Currently Watching")
                     database.add_watch_event(item["media_type"], item["id"], "Started Watching")
