@@ -3,4 +3,3 @@ pandas
 plotly
 qrcode
 Pillow
-psycopg[binary]
