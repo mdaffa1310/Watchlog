@@ -595,10 +595,23 @@ def update_media_status(item, status):
 
 
 def favorite_control(media_type, media_id, key):
-    current = database.is_favorite(media_type, media_id)
+    is_fav_fn = getattr(database, "is_favorite", None)
+    set_fav_fn = getattr(database, "set_favorite", None)
+    if not callable(is_fav_fn):
+        st.caption("☆ Favorites belum didukung di database ini.")
+        return
+    current = bool(is_fav_fn(media_type, media_id))
     label = "⭐ Remove Favorite" if current else "☆ Add Favorite"
     if st.button(label, key=key):
-        database.set_favorite(media_type, media_id, not current)
+        if callable(set_fav_fn):
+            set_fav_fn(media_type, media_id, not current)
+        else:
+            toggle_fn = getattr(database, "toggle_favorite", None)
+            if callable(toggle_fn):
+                toggle_fn(media_type, media_id)
+            else:
+                st.warning("Fungsi simpan favorit tidak tersedia di database.py.")
+                return
         st.rerun()
 
 
