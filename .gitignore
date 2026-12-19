@@ -1,0 +1,11 @@
+﻿__pycache__/
+*.py[cod]
+.venv/
+*.db
+*.db-journal
+posters/
+settings.json
+watch_dates.json
+ai_scores.json
+ai_chat_history.json
+.env
