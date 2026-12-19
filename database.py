@@ -1353,10 +1353,17 @@ def social_register(username, display_name, password, bio="", is_private=0):
     uname = (username or "").strip()
     dname = (display_name or uname).strip()
     if not uname or not password:
-        return None
+        return (False, "Username dan password wajib diisi.")
     pw_hash, pw_salt = _hash_password(password)
     conn = get_connection()
     try:
+        existing = conn.execute(
+            "SELECT id FROM social_users WHERE LOWER(username)=LOWER(?) LIMIT 1",
+            (uname,),
+        ).fetchone()
+        if existing:
+            return (False, "Username sudah digunakan.")
+
         user_id = _insert_returning_id(
             conn,
             """
@@ -1370,12 +1377,20 @@ def social_register(username, display_name, password, bio="", is_private=0):
             "SELECT id, username, display_name, bio, is_private, created_at FROM social_users WHERE id=?",
             (user_id,),
         ).fetchone()
-        return dict(row) if row else None
-    except Exception:
-        conn.rollback()
-        return None
+        if not row:
+            return (False, "Gagal memuat akun setelah registrasi.")
+        return (True, dict(row))
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return (False, str(exc) or "Registrasi gagal.")
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def social_login(username, password):
