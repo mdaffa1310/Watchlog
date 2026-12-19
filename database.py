@@ -1,5 +1,8 @@
 import os
 import re
+import hmac
+import hashlib
+import secrets
 import sqlite3
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -24,6 +27,13 @@ except ImportError:
 
 def get_database_url() -> str:
     url = (os.getenv("DATABASE_URL") or "").strip()
+    if not url:
+        try:
+            import streamlit as st
+            if "DATABASE_URL" in st.secrets:
+                url = str(st.secrets["DATABASE_URL"]).strip()
+        except Exception:
+            pass
     if not url:
         return ""
     if url.startswith("postgres://"):
@@ -127,6 +137,25 @@ def _insert_returning_id(conn, sql: str, params=()):
         return row["id"] if row else None
     conn.execute(sql, params)
     return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
+def _hash_password(password: str, salt: str = None):
+    if salt is None:
+        salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        100_000,
+    ).hex()
+    return digest, salt
+
+
+def _verify_password(password: str, stored_hash: str, salt: str) -> bool:
+    if not password or not stored_hash or not salt:
+        return False
+    digest, _ = _hash_password(password, salt)
+    return hmac.compare_digest(digest, stored_hash)
 
 
 def initialize_database():
@@ -1025,18 +1054,28 @@ def delete_collection(collection_id):
     conn.close()
 
 
-def add_collection_item(collection_id, media_type, media_id):
-    if media_type not in ("Movie", "Series"):
+def add_item_to_collection(collection_id, media_type, media_id):
+    if not media_exists(media_type, media_id):
         return False
     conn = get_connection()
     try:
-        table = "movies" if media_type == "Movie" else "series"
-        if not conn.execute(f"SELECT id FROM {table} WHERE id=?", (media_id,)).fetchone():
-            return False
-        conn.execute(
-            "INSERT INTO collection_items (collection_id, media_type, media_id) VALUES (?, ?, ?)",
-            (collection_id, media_type, media_id),
-        )
+        if is_postgres():
+            conn.execute(
+                """
+                INSERT INTO collection_items (collection_id, media_type, media_id)
+                VALUES (%s, %s, %s)
+                ON CONFLICT(collection_id, media_type, media_id) DO NOTHING
+                """,
+                (collection_id, media_type, media_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO collection_items (collection_id, media_type, media_id)
+                VALUES (?, ?, ?)
+                """,
+                (collection_id, media_type, media_id),
+            )
         conn.commit()
         return True
     except Exception:
@@ -1046,36 +1085,34 @@ def add_collection_item(collection_id, media_type, media_id):
         conn.close()
 
 
-def remove_collection_item(collection_item_id):
+def remove_item_from_collection(collection_id, media_type, media_id):
     conn = get_connection()
-    conn.execute("DELETE FROM collection_items WHERE id=?", (collection_item_id,))
+    conn.execute(
+        "DELETE FROM collection_items WHERE collection_id=? AND media_type=? AND media_id=?",
+        (collection_id, media_type, media_id),
+    )
     conn.commit()
     conn.close()
 
 
 def get_collection_items(collection_id):
     conn = get_connection()
-    order_expr = "title ASC" if is_postgres() else "title COLLATE NOCASE"
     result = conn.execute(
-        f"""
+        """
         SELECT
-            ci.id AS collection_item_id, ci.media_type,
-            m.id, m.title, m.release_year, m.genre, m.country, m.poster, m.status, m.rating,
-            m.runtime, NULL AS total_seasons, NULL AS total_episodes, NULL AS watched_episodes
+            ci.*,
+            CASE WHEN ci.media_type='Movie' THEN m.title ELSE s.title END AS title,
+            CASE WHEN ci.media_type='Movie' THEN m.poster ELSE s.poster END AS poster,
+            CASE WHEN ci.media_type='Movie' THEN m.release_year ELSE s.release_year END AS release_year,
+            CASE WHEN ci.media_type='Movie' THEN m.rating ELSE s.rating END AS rating,
+            CASE WHEN ci.media_type='Movie' THEN m.status ELSE s.status END AS status
         FROM collection_items ci
-        JOIN movies m ON ci.media_id=m.id
-        WHERE ci.collection_id=? AND ci.media_type='Movie'
-        UNION ALL
-        SELECT
-            ci.id AS collection_item_id, ci.media_type,
-            s.id, s.title, s.release_year, s.genre, s.country, s.poster, s.status, s.rating,
-            NULL AS runtime, s.total_seasons, s.total_episodes, s.watched_episodes
-        FROM collection_items ci
-        JOIN series s ON ci.media_id=s.id
-        WHERE ci.collection_id=? AND ci.media_type='Series'
-        ORDER BY {order_expr}
+        LEFT JOIN movies m ON ci.media_type='Movie' AND ci.media_id=m.id
+        LEFT JOIN series s ON ci.media_type='Series' AND ci.media_id=s.id
+        WHERE ci.collection_id=?
+        ORDER BY ci.created_at DESC
         """,
-        (collection_id, collection_id),
+        (collection_id,),
     ).fetchall()
     conn.close()
     return result
@@ -1085,44 +1122,471 @@ def get_collection_items(collection_id):
 # FAVORITES
 # =========================
 
-def set_favorite(media_type, media_id, favorite=True):
-    if media_type not in ("Movie", "Series"):
-        return False
-    conn = get_connection()
-    try:
-        if favorite:
-            if not media_exists(media_type, media_id, conn):
-                return False
-            if is_postgres():
-                conn.execute(
-                    """
-                    INSERT INTO favorites (media_type, media_id)
-                    VALUES (%s, %s)
-                    ON CONFLICT(media_type, media_id) DO NOTHING
-                    """,
-                    (media_type, media_id),
-                )
-            else:
-                conn.execute(
-                    "INSERT OR IGNORE INTO favorites (media_type, media_id) VALUES (?, ?)",
-                    (media_type, media_id),
-                )
-        else:
-            conn.execute(
-                "DELETE FROM favorites WHERE media_type=? AND media_id=?",
-                (media_type, media_id),
-            )
-        conn.commit()
-        return True
-    finally:
-        conn.close()
-
-
 def is_favorite(media_type, media_id):
     conn = get_connection()
     row = conn.execute(
-        "SELECT 1 FROM favorites WHERE media_type=? AND media_id=?",
+        "SELECT id FROM favorites WHERE media_type=? AND media_id=?",
         (media_type, media_id),
     ).fetchone()
     conn.close()
     return row is not None
+
+
+def toggle_favorite(media_type, media_id):
+    if not media_exists(media_type, media_id):
+        return False
+    conn = get_connection()
+    existing = conn.execute(
+        "SELECT id FROM favorites WHERE media_type=? AND media_id=?",
+        (media_type, media_id),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "DELETE FROM favorites WHERE media_type=? AND media_id=?",
+            (media_type, media_id),
+        )
+        conn.commit()
+        conn.close()
+        return False
+    conn.execute(
+        "INSERT INTO favorites (media_type, media_id) VALUES (?, ?)",
+        (media_type, media_id),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_favorites():
+    conn = get_connection()
+    result = conn.execute(
+        """
+        SELECT
+            f.*,
+            CASE WHEN f.media_type='Movie' THEN m.title ELSE s.title END AS title,
+            CASE WHEN f.media_type='Movie' THEN m.poster ELSE s.poster END AS poster,
+            CASE WHEN f.media_type='Movie' THEN m.release_year ELSE s.release_year END AS release_year,
+            CASE WHEN f.media_type='Movie' THEN m.rating ELSE s.rating END AS rating,
+            CASE WHEN f.media_type='Movie' THEN m.status ELSE s.status END AS status
+        FROM favorites f
+        LEFT JOIN movies m ON f.media_type='Movie' AND f.media_id=m.id
+        LEFT JOIN series s ON f.media_type='Series' AND f.media_id=s.id
+        ORDER BY f.created_at DESC
+        """
+    ).fetchall()
+    conn.close()
+    return result
+
+
+# =========================
+# REVIEWS
+# =========================
+
+def save_review(media_type, media_id, review_title, review_text, rating=0, watched_on=None):
+    if not media_exists(media_type, media_id):
+        return False
+    conn = get_connection()
+    if is_postgres():
+        conn.execute(
+            """
+            INSERT INTO reviews
+                (media_type, media_id, review_title, review_text, rating, watched_on, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, NOW())
+            ON CONFLICT(media_type, media_id) DO UPDATE SET
+                review_title=EXCLUDED.review_title,
+                review_text=EXCLUDED.review_text,
+                rating=EXCLUDED.rating,
+                watched_on=EXCLUDED.watched_on,
+                updated_at=NOW()
+            """,
+            (media_type, media_id, review_title, review_text, rating, watched_on),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO reviews
+                (media_type, media_id, review_title, review_text, rating, watched_on, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(media_type, media_id) DO UPDATE SET
+                review_title=excluded.review_title,
+                review_text=excluded.review_text,
+                rating=excluded.rating,
+                watched_on=excluded.watched_on,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            (media_type, media_id, review_title, review_text, rating, watched_on),
+        )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_review(media_type, media_id):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT * FROM reviews WHERE media_type=? AND media_id=?",
+        (media_type, media_id),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_reviews():
+    conn = get_connection()
+    result = conn.execute(
+        """
+        SELECT
+            r.*,
+            CASE WHEN r.media_type='Movie' THEN m.title ELSE s.title END AS title,
+            CASE WHEN r.media_type='Movie' THEN m.poster ELSE s.poster END AS poster
+        FROM reviews r
+        LEFT JOIN movies m ON r.media_type='Movie' AND r.media_id=m.id
+        LEFT JOIN series s ON r.media_type='Series' AND r.media_id=s.id
+        ORDER BY r.updated_at DESC
+        """
+    ).fetchall()
+    conn.close()
+    return result
+
+
+def delete_review(media_type, media_id):
+    conn = get_connection()
+    conn.execute(
+        "DELETE FROM reviews WHERE media_type=? AND media_id=?",
+        (media_type, media_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+# =========================
+# WATCHLIST DETAILS
+# =========================
+
+def save_watchlist_detail(media_type, media_id, priority="Normal", target_date=None, note=""):
+    if not media_exists(media_type, media_id):
+        return False
+    conn = get_connection()
+    if is_postgres():
+        conn.execute(
+            """
+            INSERT INTO watchlist_details (media_type, media_id, priority, target_date, note)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT(media_type, media_id) DO UPDATE SET
+                priority=EXCLUDED.priority,
+                target_date=EXCLUDED.target_date,
+                note=EXCLUDED.note
+            """,
+            (media_type, media_id, priority, target_date, note),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO watchlist_details (media_type, media_id, priority, target_date, note)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(media_type, media_id) DO UPDATE SET
+                priority=excluded.priority,
+                target_date=excluded.target_date,
+                note=excluded.note
+            """,
+            (media_type, media_id, priority, target_date, note),
+        )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_watchlist_detail(media_type, media_id):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT * FROM watchlist_details WHERE media_type=? AND media_id=?",
+        (media_type, media_id),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+# =========================
+# WATCH SESSIONS
+# =========================
+
+def add_watch_session(media_type, media_id, mood, available_minutes=120, audience="Solo", match_score=0, feedback="Pending"):
+    if not media_exists(media_type, media_id):
+        return False
+    conn = get_connection()
+    conn.execute(
+        """
+        INSERT INTO watch_sessions
+            (media_type, media_id, mood, available_minutes, audience, match_score, feedback)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (media_type, media_id, mood, available_minutes, audience, match_score, feedback),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_watch_sessions():
+    conn = get_connection()
+    result = conn.execute(
+        """
+        SELECT
+            ws.*,
+            CASE WHEN ws.media_type='Movie' THEN m.title ELSE s.title END AS title,
+            CASE WHEN ws.media_type='Movie' THEN m.poster ELSE s.poster END AS poster
+        FROM watch_sessions ws
+        LEFT JOIN movies m ON ws.media_type='Movie' AND ws.media_id=m.id
+        LEFT JOIN series s ON ws.media_type='Series' AND ws.media_id=s.id
+        ORDER BY ws.created_at DESC
+        """
+    ).fetchall()
+    conn.close()
+    return result
+
+
+# =========================
+# SOCIAL AUTH & PROFILES
+# =========================
+
+def social_register(username, display_name, password, bio="", is_private=0):
+    uname = (username or "").strip()
+    dname = (display_name or uname).strip()
+    if not uname or not password:
+        return None
+    pw_hash, pw_salt = _hash_password(password)
+    conn = get_connection()
+    try:
+        user_id = _insert_returning_id(
+            conn,
+            """
+            INSERT INTO social_users (username, display_name, password_hash, password_salt, bio, is_private)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (uname, dname, pw_hash, pw_salt, bio or "", int(bool(is_private))),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT id, username, display_name, bio, is_private, created_at FROM social_users WHERE id=?",
+            (user_id,),
+        ).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        conn.rollback()
+        return None
+    finally:
+        conn.close()
+
+
+def social_login(username, password):
+    uname = (username or "").strip()
+    if not uname or not password:
+        return None
+    conn = get_connection()
+    try:
+        if is_postgres():
+            row = conn.execute(
+                "SELECT * FROM social_users WHERE LOWER(username)=LOWER(%s) LIMIT 1",
+                (uname,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM social_users WHERE LOWER(username)=LOWER(?) LIMIT 1",
+                (uname,),
+            ).fetchone()
+        if not row:
+            return None
+        user = dict(row)
+        if not _verify_password(password, user.get("password_hash", ""), user.get("password_salt", "")):
+            return None
+        user.pop("password_hash", None)
+        user.pop("password_salt", None)
+        return user
+    finally:
+        conn.close()
+
+
+def social_get_user(user_id):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT id, username, display_name, bio, is_private, created_at FROM social_users WHERE id=?",
+        (user_id,),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def social_get_user_by_username(username):
+    uname = (username or "").strip()
+    if not uname:
+        return None
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT id, username, display_name, bio, is_private, created_at FROM social_users WHERE LOWER(username)=LOWER(?)",
+        (uname,),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def social_update_profile(user_id, display_name, bio="", is_private=0):
+    conn = get_connection()
+    conn.execute(
+        "UPDATE social_users SET display_name=?, bio=?, is_private=? WHERE id=?",
+        ((display_name or "").strip(), bio or "", int(bool(is_private)), user_id),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def social_search_users(query="", limit=25):
+    q = f"%{(query or '').strip().lower()}%"
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT id, username, display_name, bio, is_private, created_at
+        FROM social_users
+        WHERE LOWER(username) LIKE ? OR LOWER(display_name) LIKE ?
+        ORDER BY username ASC
+        LIMIT ?
+        """,
+        (q, q, int(limit)),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+# =========================
+# SOCIAL FOLLOWS / POSTS / LIKES / COMMENTS
+# =========================
+
+def social_follow(follower_id, following_id):
+    if follower_id == following_id:
+        return False
+    conn = get_connection()
+    try:
+        if is_postgres():
+            conn.execute(
+                """
+                INSERT INTO social_follows (follower_id, following_id, status)
+                VALUES (%s, %s, 'accepted')
+                ON CONFLICT(follower_id, following_id) DO NOTHING
+                """,
+                (follower_id, following_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO social_follows (follower_id, following_id, status)
+                VALUES (?, ?, 'accepted')
+                """,
+                (follower_id, following_id),
+            )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        return False
+    finally:
+        conn.close()
+
+
+def social_unfollow(follower_id, following_id):
+    conn = get_connection()
+    conn.execute(
+        "DELETE FROM social_follows WHERE follower_id=? AND following_id=?",
+        (follower_id, following_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def social_create_post(user_id, title, media_type="Movie", review_text="", rating=0, spoiler=0, visibility="public"):
+    conn = get_connection()
+    post_id = _insert_returning_id(
+        conn,
+        """
+        INSERT INTO social_posts (user_id, title, media_type, review_text, rating, spoiler, visibility)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (user_id, title, media_type, review_text, rating, int(bool(spoiler)), visibility),
+    )
+    conn.commit()
+    conn.close()
+    return post_id
+
+
+def social_get_feed(limit=50):
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT
+            p.*,
+            u.username,
+            u.display_name,
+            (SELECT COUNT(*) FROM social_likes l WHERE l.post_id = p.id) AS like_count,
+            (SELECT COUNT(*) FROM social_comments c WHERE c.post_id = p.id) AS comment_count
+        FROM social_posts p
+        JOIN social_users u ON u.id = p.user_id
+        WHERE p.visibility = 'public'
+        ORDER BY p.created_at DESC
+        LIMIT ?
+        """,
+        (int(limit),),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def social_toggle_like(post_id, user_id):
+    conn = get_connection()
+    existing = conn.execute(
+        "SELECT id FROM social_likes WHERE post_id=? AND user_id=?",
+        (post_id, user_id),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "DELETE FROM social_likes WHERE post_id=? AND user_id=?",
+            (post_id, user_id),
+        )
+        conn.commit()
+        conn.close()
+        return False
+    conn.execute(
+        "INSERT INTO social_likes (post_id, user_id) VALUES (?, ?)",
+        (post_id, user_id),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def social_add_comment(post_id, user_id, comment_text):
+    text = (comment_text or "").strip()
+    if not text:
+        return False
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO social_comments (post_id, user_id, comment_text) VALUES (?, ?, ?)",
+        (post_id, user_id, text),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def social_get_comments(post_id):
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT c.*, u.username, u.display_name
+        FROM social_comments c
+        JOIN social_users u ON u.id = c.user_id
+        WHERE c.post_id=?
+        ORDER BY c.created_at ASC
+        """,
+        (post_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
